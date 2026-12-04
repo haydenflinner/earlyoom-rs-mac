@@ -8,8 +8,13 @@
 //! and swapped-out pages, which under pressure are most of a hog's memory.
 //! --prefer/--avoid shift a process' effective size by +/-30% of total
 //! memory, the same trick earlyoom uses for OOM_SCORE_PREFER/OOM_SCORE_AVOID.
+//! Age and growth then adjust that size: a process that has survived for
+//! hours is treated as load-bearing and discounted, while a process gaining
+//! memory quickly is treated as evidence of a runaway and amplified.
 
 use regex_lite::Regex;
+use std::collections::HashMap;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, System, UpdateKind};
 
 /// How much of total memory --prefer/--avoid add/subtract from the
@@ -24,7 +29,13 @@ pub struct ProcInfo {
     pub mem_kib: u64,
     pub name: String,
     pub cmdline: String,
-    /// mem_kib adjusted by --prefer/--avoid. Used for sorting only.
+    /// Process start time, seconds since the Unix epoch.
+    pub start_time: u64,
+    /// Process age in seconds when scanned. Long-lived processes carry state.
+    pub age_seconds: u64,
+    /// Positive footprint growth measured by the daemon, KiB per minute.
+    pub growth_kib_per_min: u64,
+    /// mem_kib adjusted by prefer/avoid, age and growth. Sorting only.
     pub effective_mem_kib: i64,
 }
 
@@ -35,10 +46,15 @@ pub struct SelectOpts<'a> {
     pub ignore_root_user: bool,
     /// Never pick ourselves.
     pub self_pid: i32,
+    /// Discount proven long-lived processes. Enabled by default.
+    pub age_weight: bool,
+    /// Amplify processes whose footprint is growing quickly.
+    pub growth_weight: bool,
 }
 
 fn matches(regex: &Regex, p: &ProcInfo) -> bool {
-    regex.is_match(&p.name) || (!p.cmdline.is_empty() && p.cmdline != p.name && regex.is_match(&p.cmdline))
+    regex.is_match(&p.name)
+        || (!p.cmdline.is_empty() && p.cmdline != p.name && regex.is_match(&p.cmdline))
 }
 
 /// Compute effective size after prefer/avoid adjustment.
@@ -47,13 +63,30 @@ fn effective_mem(p: &ProcInfo, total_kib: u64, opts: &SelectOpts) -> i64 {
     let mut mem = p.mem_kib as i64;
     let delta = (total_kib as f64 * PREFER_AVOID_FRACTION) as i64;
     if let Some(re) = opts.prefer
-        && matches(re, p) {
-            mem += delta;
-        }
+        && matches(re, p)
+    {
+        mem += delta;
+    }
     if let Some(re) = opts.avoid
-        && matches(re, p) {
-            mem -= delta;
-        }
+        && matches(re, p)
+    {
+        mem -= delta;
+    }
+    if opts.age_weight {
+        // Citizenship is evidence, not immunity. The discount grows linearly
+        // to the same 30%-of-RAM weight as --avoid at four hours: a 3 GiB
+        // terminal or editor that has survived the day is never a sensible
+        // victim, while a truly enormous old hog can still lose to nothing.
+        let age_fraction = (p.age_seconds as f64 / (4.0 * 3600.0)).min(1.0);
+        mem -= (total_kib as f64 * 0.30 * age_fraction) as i64;
+    }
+    if opts.growth_weight {
+        // Growth is the runaway signal footprint alone misses. One GiB/minute
+        // earns a 20%-of-RAM bonus; the cap keeps a noisy first sample from
+        // making a small process outrank every real hog forever.
+        let growth_fraction = (p.growth_kib_per_min as f64 / (1024.0 * 1024.0)).min(1.0);
+        mem += (total_kib as f64 * 0.20 * growth_fraction) as i64;
+    }
     mem
 }
 
@@ -74,9 +107,10 @@ fn is_candidate(p: &ProcInfo, opts: &SelectOpts) -> bool {
         return false;
     }
     if let Some(re) = opts.ignore
-        && matches(re, p) {
-            return false;
-        }
+        && matches(re, p)
+    {
+        return false;
+    }
     true
 }
 
@@ -106,6 +140,33 @@ pub fn select_victim(procs: &[ProcInfo], total_kib: u64, opts: &SelectOpts) -> O
         }
     }
     victim
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Update each process' positive growth rate from the previous scan. The key
+/// includes the process start time so a reused pid cannot inherit another
+/// process' growth. Samples vanish with their process; memory that shrinks
+/// simply earns no bonus.
+pub fn note_growth(procs: &mut [ProcInfo], samples: &mut HashMap<(i32, u64), (u64, Instant)>) {
+    let now = Instant::now();
+    let mut live = HashMap::with_capacity(procs.len());
+    for p in procs.iter_mut() {
+        let key = (p.pid, p.start_time);
+        if let Some((old_mem, at)) = samples.get(&key) {
+            let elapsed = at.elapsed().as_secs_f64();
+            if elapsed >= 0.1 && p.mem_kib > *old_mem {
+                p.growth_kib_per_min = ((p.mem_kib - *old_mem) as f64 * 60.0 / elapsed) as u64;
+            }
+        }
+        live.insert(key, (p.mem_kib, now));
+    }
+    *samples = live;
 }
 
 /// phys_footprint in KiB: what Activity Monitor calls "Memory", including
@@ -146,6 +207,9 @@ pub fn scan_processes(sys: &mut System) -> Vec<ProcInfo> {
             pid: p.pid().as_u32() as i32,
             uid: p.user_id().map(|u| **u).unwrap_or(u32::MAX),
             mem_kib: footprint_kib(p.pid().as_u32() as i32).unwrap_or(p.memory() / 1024),
+            start_time: p.start_time(),
+            age_seconds: now_unix().saturating_sub(p.start_time()),
+            growth_kib_per_min: 0,
             name: p.name().to_string_lossy().into_owned(),
             cmdline: p
                 .cmd()
@@ -161,10 +225,7 @@ pub fn scan_processes(sys: &mut System) -> Vec<ProcInfo> {
 /// Refresh a single pid; returns false if the process is gone or a zombie.
 pub fn is_alive(sys: &mut System, pid: i32) -> bool {
     let sysinfo_pid = Pid::from_u32(pid as u32);
-    if sys
-        .refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sysinfo_pid]), false)
-        == 0
-    {
+    if sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sysinfo_pid]), false) == 0 {
         return false;
     }
     match sys.process(sysinfo_pid) {
@@ -186,6 +247,9 @@ mod tests {
             mem_kib,
             name: name.to_string(),
             cmdline: format!("/usr/bin/{}", name),
+            start_time: 0,
+            age_seconds: 0,
+            growth_kib_per_min: 0,
             effective_mem_kib: 0,
         }
     }
@@ -197,6 +261,8 @@ mod tests {
             ignore: None,
             ignore_root_user: false,
             self_pid: -1,
+            age_weight: true,
+            growth_weight: true,
         }
     }
 
@@ -292,15 +358,51 @@ mod tests {
         let procs = [
             proc(0, 0, 90 * 1024 * 1024, "kernel_task"),
             proc(1, 0, 90 * 1024 * 1024, "launchd"),
-            proc(50, 0, 90 * 1024 * 1024, "rootd"),     // root-owned
+            proc(50, 0, 90 * 1024 * 1024, "rootd"), // root-owned
             proc(999, 501, 90 * 1024 * 1024, "myself"), // self
-            proc(101, 501, 0, "zombie-ish"),            // mem=0
+            proc(101, 501, 0, "zombie-ish"),        // mem=0
             proc(102, 501, 1024, "victim"),
         ];
         // Everything else is excluded; "victim" is the only choice.
         assert_eq!(
             select_victim(&procs, TOTAL_KIB, &o).map(|v| v.pid),
             Some(102)
+        );
+    }
+
+    #[test]
+    fn age_protects_load_bearing_memory() {
+        let mut young = proc(100, 501, 4 * 1024 * 1024, "young-build");
+        young.age_seconds = 60;
+        let mut old = proc(101, 501, 4 * 1024 * 1024, "old-terminal");
+        old.age_seconds = 6 * 3600;
+        assert_eq!(
+            select_victim(&[young, old], TOTAL_KIB, &opts()).map(|v| v.pid),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn age_is_not_absolute_immunity() {
+        let mut young = proc(100, 501, 1024 * 1024, "small-young");
+        young.age_seconds = 60;
+        let mut old = proc(101, 501, 9 * 1024 * 1024, "huge-old");
+        old.age_seconds = 24 * 3600;
+        assert_eq!(
+            select_victim(&[young, old], TOTAL_KIB, &opts()).map(|v| v.pid),
+            Some(101)
+        );
+    }
+
+    #[test]
+    fn fast_growth_makes_a_young_process_guilty() {
+        let mut growing = proc(100, 501, 4 * 1024 * 1024, "growing-build");
+        growing.age_seconds = 120;
+        growing.growth_kib_per_min = 1024 * 1024;
+        let steady = proc(101, 501, 5 * 1024 * 1024, "steady");
+        assert_eq!(
+            select_victim(&[growing, steady], TOTAL_KIB, &opts()).map(|v| v.pid),
+            Some(100)
         );
     }
 }

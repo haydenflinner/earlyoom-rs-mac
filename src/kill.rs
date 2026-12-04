@@ -73,11 +73,7 @@ pub fn kill_wait(sys: &mut System, args: &Args, pid: i32, mut sig: libc::c_int) 
                     warn(&format!("escalating to SIGKILL after {:.3} seconds", secs));
                     send_signal(args, pid, sig)?;
                 }
-                Ok(m) => debug(&format!(
-                    "waiting for pid {}: {}",
-                    pid,
-                    mem_stats_line(&m)
-                )),
+                Ok(m) => debug(&format!("waiting for pid {}: {}", pid, mem_stats_line(&m))),
                 Err(_) => {}
             }
         }
@@ -88,7 +84,10 @@ pub fn kill_wait(sys: &mut System, args: &Args, pid: i32, mut sig: libc::c_int) 
     }
 
     warn(&format!("process {} did not exit", pid));
-    Err(io::Error::new(io::ErrorKind::TimedOut, "process did not exit"))
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "process did not exit",
+    ))
 }
 
 /// Spawn a helper program and let a background thread reap it.
@@ -207,9 +206,17 @@ pub fn below_kill_limits(args: &Args, m: &MemInfo) -> bool {
 /// Which triggers fired, for the log.
 pub fn trigger_reason(args: &Args, m: &MemInfo, kill: bool) -> String {
     let (mem, swap, grow) = if kill {
-        (args.mem_kill_percent, args.swap_kill_percent, args.swap_grow_kill_kib)
+        (
+            args.mem_kill_percent,
+            args.swap_kill_percent,
+            args.swap_grow_kill_kib,
+        )
     } else {
-        (args.mem_term_percent, args.swap_term_percent, args.swap_grow_term_kib)
+        (
+            args.mem_term_percent,
+            args.swap_term_percent,
+            args.swap_grow_term_kib,
+        )
     };
     let mut why = Vec::new();
     if mem_below(m, mem, swap) {
@@ -252,12 +259,14 @@ fn sig_name(sig: libc::c_int) -> &'static str {
 pub fn kill_process(sys: &mut System, args: &Args, sig: libc::c_int, victim: &ProcInfo) {
     let sig_name = sig_name(sig);
     warn(&format!(
-        "sending {} to process {} uid {} \"{}\": footprint {} MiB, cmdline \"{}\"",
+        "sending {} to process {} uid {} \"{}\": footprint {} MiB, age {} min, growth {} MiB/min, cmdline \"{}\"",
         sig_name,
         victim.pid,
         victim.uid,
         victim.name,
         victim.mem_kib / 1024,
+        victim.age_seconds / 60,
+        victim.growth_kib_per_min / 1024,
         victim.cmdline,
     ));
 
@@ -315,6 +324,8 @@ mod tests {
             prefer: None,
             avoid: None,
             ignore: None,
+            age_weight: true,
+            growth_weight: true,
             dryrun: false,
             set_my_priority: false,
         }

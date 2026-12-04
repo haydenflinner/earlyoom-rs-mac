@@ -80,14 +80,11 @@ fn sleep_time_ms(args: &Args, m: &MemInfo) -> u64 {
         return MIN_SLEEP;
     }
 
-    let mem_headroom = ((m.effective_mem_percent() - args.mem_term_percent)
-        * m.user_mem_total_kib as f64
-        / 100.0)
-        .max(0.0);
-    let swap_headroom = ((m.swap_free_percent - args.swap_term_percent)
-        * m.swap_total_kib as f64
-        / 100.0)
-        .max(0.0);
+    let mem_headroom =
+        ((m.effective_mem_percent() - args.mem_term_percent) * m.user_mem_total_kib as f64 / 100.0)
+            .max(0.0);
+    let swap_headroom =
+        ((m.swap_free_percent - args.swap_term_percent) * m.swap_total_kib as f64 / 100.0).max(0.0);
     let ms = (mem_headroom / MEM_FILL_RATE + swap_headroom / SWAP_FILL_RATE) as u64;
     ms.clamp(MIN_SLEEP, MAX_SLEEP)
 }
@@ -127,6 +124,7 @@ fn is_executable(path: &str) -> bool {
 /// Main event loop. Never returns.
 fn poll_loop(args: &Args) -> ! {
     let mut sys = System::new();
+    let mut growth_samples = std::collections::HashMap::new();
     // Print a memory report when this reaches zero. Starts at zero so the
     // first report prints immediately.
     let mut report_countdown_ms: i64 = 0;
@@ -152,8 +150,24 @@ fn poll_loop(args: &Args) -> ! {
             ));
         }
 
+        // Scans are cheap next to a pressure episode, and growth needs a
+        // baseline before the trigger line. Scan through warn/critical even
+        // when no kill is due yet; clear the baseline after the machine has
+        // returned to normal.
+        let pressured = m.pressure_level >= meminfo::PRESSURE_WARN;
+        let mut scanned = if sig != 0 || pressured {
+            let mut p = procs::scan_processes(&mut sys);
+            procs::note_growth(&mut p, &mut growth_samples);
+            Some(p)
+        } else {
+            growth_samples.clear();
+            None
+        };
+
         if sig != 0 {
-            let procs = procs::scan_processes(&mut sys);
+            let procs = scanned
+                .take()
+                .unwrap_or_else(|| procs::scan_processes(&mut sys));
             debug(&format!("{} candidate processes", procs.len()));
             let opts = SelectOpts {
                 prefer: args.prefer.as_ref(),
@@ -161,6 +175,8 @@ fn poll_loop(args: &Args) -> ! {
                 ignore: args.ignore.as_ref(),
                 ignore_root_user: args.ignore_root_user,
                 self_pid: std::process::id() as i32,
+                age_weight: args.age_weight,
+                growth_weight: args.growth_weight,
             };
             let victim = procs::select_victim(&procs, m.mem_total_kib, &opts);
 

@@ -65,7 +65,13 @@ Usage: earlyoom [OPTION]...
 ```
 
 `--prefer` and `--avoid` shift a process' effective size by ±30 % of total
-memory (mirroring earlyoom's `OOM_SCORE_PREFER`/`OOM_SCORE_AVOID`).
+memory (mirroring earlyoom's `OOM_SCORE_PREFER`/`OOM_SCORE_AVOID`). Victim
+selection is also age- and growth-aware by default: age discounts the score
+linearly up to the same 30 % of RAM at four hours, because a process that
+has survived for hours is usually load-bearing state; positive footprint
+growth amplifies the score up to 20 % of RAM at 1 GiB/minute, because a
+young fast-growing process is the runaway shape. `--no-age-weight` and
+`--no-growth-weight` disable those adjustments.
 
 The `-N` hook script receives `EARLYOOM_PID`, `EARLYOOM_UID`,
 `EARLYOOM_NAME`, `EARLYOOM_CMDLINE` and `EARLYOOM_VM_RSS_MB` in its
@@ -131,8 +137,9 @@ Other details:
 * Swap comes from the `vm.swapusage` sysctl.
 * Processes are enumerated via `libproc` (`proc_pidinfo`/`KERN_PROCARGS2`).
 * macOS has no `oom_score`; the victim is the process with the largest
-  physical footprint (`proc_pid_rusage`), adjusted by `--prefer`/`--avoid`.
-  Unlike RSS, the footprint includes compressed and swapped-out pages.
+  physical footprint (`proc_pid_rusage`), adjusted by `--prefer`/`--avoid`,
+  age and growth. Unlike RSS, the footprint includes compressed and
+  swapped-out pages.
 
 ## Differences vs. Linux earlyoom
 

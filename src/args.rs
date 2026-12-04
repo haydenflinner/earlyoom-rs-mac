@@ -42,6 +42,10 @@ pub struct Args {
     pub prefer: Option<Regex>,
     pub avoid: Option<Regex>,
     pub ignore: Option<Regex>,
+    /// Discount long-lived processes in victim selection (default on).
+    pub age_weight: bool,
+    /// Amplify fast-growing processes in victim selection (default on).
+    pub growth_weight: bool,
     /// Don't actually kill anything.
     pub dryrun: bool,
     /// Raise our scheduling priority (-p).
@@ -157,13 +161,16 @@ Usage: earlyoom [OPTION]...
                             (matched against process name and command line)
   --avoid REGEX             avoid killing processes matching REGEX
   --ignore REGEX            ignore processes matching REGEX
+  --no-age-weight           do not discount long-lived processes when picking victims
+  --no-growth-weight        do not amplify fast-growing processes when picking victims
   --dryrun                  dry run (do not kill any processes)
   -h, --help                this help text
 
 macOS notes:
-  * There is no oom_score on macOS; victims are chosen by physical
+  * There is no oom_score on macOS; victims are ranked by physical
     footprint, which unlike RSS includes compressed and swapped-out pages
-    (RSS when the footprint is unreadable).
+    (RSS when the footprint is unreadable). Age discounts the score linearly
+    up to four hours; growth up to 1 GiB/minute amplifies it.
   * kernel_task (pid 0) and launchd (pid 1) are never killed.
   * --kernel-oom does not exist on macOS.
   * Available memory is free + file-backed + purgeable pages, as a share of
@@ -203,6 +210,8 @@ pub fn parse_args(m: &MemInfo, argv0: &str) -> Args {
         prefer: None,
         avoid: None,
         ignore: None,
+        age_weight: true,
+        growth_weight: true,
         dryrun: false,
         set_my_priority: false,
     };
@@ -216,7 +225,10 @@ pub fn parse_args(m: &MemInfo, argv0: &str) -> Args {
         eprintln!("Option -i is ignored since earlyoom v1.7");
     }
     if pa.contains("--kernel-oom") {
-        fatal(13, "--kernel-oom is not supported on macOS (no sysrq-trigger)");
+        fatal(
+            13,
+            "--kernel-oom is not supported on macOS (no sysrq-trigger)",
+        );
     }
     if pa.contains("--sort-by-rss") {
         eprintln!("--sort-by-rss: RSS is the only sort criterion on macOS");
@@ -357,6 +369,14 @@ pub fn parse_args(m: &MemInfo, argv0: &str) -> Args {
         args.ignore_root_user = true;
         eprintln!("Processes owned by root will not be killed");
     }
+    if pa.contains("--no-age-weight") {
+        args.age_weight = false;
+        eprintln!("Age weighting disabled");
+    }
+    if pa.contains("--no-growth-weight") {
+        args.growth_weight = false;
+        eprintln!("Growth weighting disabled");
+    }
     args.dryrun = pa.contains("--dryrun");
     if args.dryrun {
         warn("dryrun mode enabled, will not kill anything");
@@ -401,7 +421,10 @@ pub fn parse_args(m: &MemInfo, argv0: &str) -> Args {
     if !rest.is_empty() {
         fatal(
             13,
-            &format!("extra argument not understood: '{}'", rest[0].to_string_lossy()),
+            &format!(
+                "extra argument not understood: '{}'",
+                rest[0].to_string_lossy()
+            ),
         );
     }
 

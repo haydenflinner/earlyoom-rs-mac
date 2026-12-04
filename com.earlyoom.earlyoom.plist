@@ -22,7 +22,9 @@
     <key>ProgramArguments</key>
     <array>
         <string>/Users/wow/.local/bin/earlyoom</string>
-        <string>--prefer</string><string>rustc|cargo|clang|clang\+\+|\bld\b|lld|ld64</string>
+        <string>--prefer</string><string>^(rustc|clang|clang\+\+|ld|lld|ld64|typst)$|Chrome for Testing|chrome-headless-shell|vite\.js</string>
+        <string>--ignore</string><string>^(WindowServer|loginwindow|launchd|zsh|bash|fish|sh|devin|earlyoom|literate-keeper|iroh-relay|literate-thin|Terminal|iTerm2|wezterm|WezTerm)$|Orca|orca-provider-exec|devnet\.mjs|devnet-hub</string>
+        <string>--avoid</string><string>^Firefox$|plugin-container</string>
         <!-- Memory report every 60 s; every 1 s under memory pressure. -->
         <string>-r</string><string>60</string>
         <!-- Tune to taste, e.g.: -->
